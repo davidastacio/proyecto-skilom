@@ -3,6 +3,10 @@
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
 # -Fsr4K        PC FidelityFX 4.1.2 at 3840x2160 (quality, balanced or performance)
+# -Gpu nvidia   Select NVIDIA, portable FSR 3, 1080p and 30 base FPS
+# -Upscale      Host temporal upscaling at -Output (defaults to 1080p)
+# -FrameGeneration fsr3  Experimental FSR 3 interpolation (including RTX 30)
+# -BaseFps      Limit rendered frames independently of generated frames
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
@@ -11,7 +15,13 @@ param(
     [switch]$Safe,
     [switch]$RayTracing,
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
+    [ValidateSet('auto', 'nvidia', 'amd')][string]$Gpu = 'auto',
+    [ValidateSet('quality', 'balanced', 'performance')][string]$Upscale,
+    [ValidateSet('1920x1080', '2560x1440', '3840x2160')][string]$Output = '1920x1080',
+    [ValidateSet('off', 'fsr3')][string]$FrameGeneration = 'off',
+    [ValidateRange(1, 240)][int]$BaseFps,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
+    [string]$Runtime,
     [hashtable]$More = @{}
 )
 $settings = @{
@@ -26,10 +36,32 @@ if ($Safe) {
     $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
-if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
+if ($Fsr4K -and $Upscale) { throw 'Choose -Fsr4K or -Upscale, not both.' }
+if ($Gpu -eq 'nvidia') {
+    $settings.VICTORY_D3D12_ADAPTER = 'NVIDIA'
+    $settings.VICTORY_FSR_VERSION = '3'
+    if (-not $BaseFps) { $BaseFps = 30 }
+    # Keep the first NVIDIA profile conservative; performance switches in
+    # -More remain explicit, rather than assuming AMD measurements transfer.
+    $settings.VICTORY_CARD_AWAKE = '0'
+}
+if ($Gpu -eq 'amd') { $settings.VICTORY_D3D12_ADAPTER = 'AMD' }
+if ($Fsr4K) {
+    $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant()
+    if ($Gpu -ne 'nvidia') { $settings.VICTORY_FSR_VERSION = '4.1.2' }
+}
+if ($FrameGeneration -eq 'fsr3' -and -not $Upscale -and -not $Fsr4K) { $Upscale = 'quality' }
+if ($Upscale) {
+    $settings.VICTORY_FSR = $Upscale.ToLowerInvariant()
+    $settings.VICTORY_FSR_OUTPUT = $Output
+}
+$settings.VICTORY_FRAME_GENERATION = $FrameGeneration
+if ($BaseFps) {
+    $settings.VICTORY_FRAME_INTERVAL_MS = (1000.0 / $BaseFps).ToString('R', [Globalization.CultureInfo]::InvariantCulture)
+}
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
-$victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
+$victory = if ($Runtime) { [IO.Path]::GetFullPath($Runtime) } else { Join-Path $PSScriptRoot "..\target\$Build\victory.exe" }
 if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README.md)."; exit 1 }
 if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; exit 1 }
 # (Other settings left over in this window go; where your files are stays.)

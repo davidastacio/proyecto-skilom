@@ -11,8 +11,9 @@
 //! title's command list and resources (their host list and host copies, in
 //! the states the title gives, see `victory_gpu::external`). The rest passes
 //! through unchanged: sizes, flags, jitter, motion-vector scale, camera
-//! values, the resource descriptions, the context. Only the upscaler: other
-//! effects (frame generation) are refused.
+//! values, the resource descriptions, the context. Console effects other
+//! than upscaling are refused. Optional host FSR 3 frame generation uses
+//! this dispatch's temporal inputs and our own PC swap chain instead.
 #![allow(non_snake_case)]
 // Title code calls these through its import table.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -300,6 +301,10 @@ fn is_fsr_4_1_2(name: &str) -> bool {
 
 /// The SDK supplies the version id to put in the context creation chain.
 fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String), String> {
+    let preference = std::env::var("VICTORY_FSR_VERSION").unwrap_or_else(|_| "auto".into());
+    if !matches!(preference.as_str(), "auto" | "3" | "4.1.2") {
+        return Err("VICTORY_FSR_VERSION: expected auto, 3 or 4.1.2".into());
+    }
     let mut count = 0u64;
     let mut query = GetVersions {
         header: Header {
@@ -314,18 +319,19 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
     };
     // SAFETY: a version query naming the host device.
     let code = unsafe { query_fn(null_mut(), &mut query.header) };
-    if code != OK || count == 0 {
+    if code != OK || count == 0 || count > 256 {
         return Err(format!(
             "it offers no upscaler for the host GPU (code {code})"
         ));
     }
-    let mut names = vec![null::<c_char>(); count as usize];
+    let capacity = count as usize;
+    let mut names = vec![null::<c_char>(); capacity];
     let mut ids = vec![0u64; names.len()];
     query.names = names.as_mut_ptr();
     query.ids = ids.as_mut_ptr();
     // SAFETY: as above, with room for `count` names.
     let code = unsafe { query_fn(null_mut(), &mut query.header) };
-    if code != OK {
+    if code != OK || count as usize > capacity {
         return Err(format!(
             "upscaler version names could not be queried (code {code})"
         ));
@@ -337,16 +343,23 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
             let name = unsafe { CStr::from_ptr(name) }
                 .to_string_lossy()
                 .into_owned();
-            if is_fsr_4_1_2(&name) {
-                return Ok((id, name));
-            }
-            available.push(name);
+            available.push((id, name));
         }
     }
-    Err(format!(
-        "no FSR 4.1.2 provider for this adapter (available: {})",
-        available.join(", ")
-    ))
+    choose_provider(&available, &preference).ok_or_else(|| format!(
+        "no FSR {preference} provider for this adapter (available: {available:?})"))
+}
+
+fn choose_provider(available: &[(u64, String)], preference: &str) -> Option<(u64, String)> {
+    use victory_gpu::fidelityfx::version;
+    available.iter().filter(|(_, name)| match preference {
+        "4.1.2" => is_fsr_4_1_2(name),
+        "3" => version(name).is_some_and(|v| v[0] == 3),
+        // FSR 3 is the portable default. FSR 4 is selected explicitly on
+        // hardware which supports it; enumeration alone may list it on
+        // adapters on which creating an ML upscaler later fails.
+        _ => version(name).is_some_and(|v| v[0] == 3),
+    }).max_by_key(|(_, name)| version(name)).cloned()
 }
 
 /// Puts the host backend after the title's upscaler description, in place
@@ -442,12 +455,11 @@ extern "C" fn ffxCreateContext(
         .then(|| unsafe { CStr::from_ptr(version.name) }.to_string_lossy());
     if query_code != OK
         || version.id != host.provider_id
-        || !name.as_deref().is_some_and(is_fsr_4_1_2)
     {
         tracing::warn!(
             query_code,
             provider = name.as_deref().unwrap_or("?"),
-            "FidelityFX created a different provider than the requested 4.1.2"
+            "FidelityFX created a different provider than requested"
         );
         // SAFETY: the PC provider just created the context with this allocator.
         unsafe { (host.destroy)(context, memory) };
@@ -618,6 +630,12 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         return PARAMETER;
     };
     let list = dispatch.list.cast::<Object>().cast_const();
+    if victory_gpu::frame_generation::requested().unwrap_or(false) {
+        // The initial FG implementation has no ring for title temporal
+        // inputs. Drain prior presentation/submission before recording the
+        // next prepare pass; never race a callback with these resources.
+        victory_gpu::external::finish_submitted();
+    }
     victory_gpu::external::record(list, |list| {
         record_dispatch(list, host, context, &ctx, &mut dispatch, output_size)
     })
@@ -698,17 +716,30 @@ fn record_dispatch(
     // SAFETY: the PC dispatch on host objects. The context is live and locked.
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
     if code == OK {
+        let resource = |index: usize| victory_gpu::fidelityfx::Resource {
+            resource: dispatch.resources[index].resource,
+            description: dispatch.resources[index].description,
+            state: dispatch.resources[index].state,
+        };
+        let value = |index: usize| f32::from_bits(dispatch.settings[index]);
+        list.prepare_frame_generation(&victory_gpu::frame_generation::TemporalInputs {
+            depth: resource(1), motion: resource(2), render: dispatch.render_size, output: output_size,
+            jitter: dispatch.jitter, motion_scale: dispatch.motion_scale,
+            frame_ms: value(2), reset: dispatch.settings[4] != 0,
+            near: value(5), far: value(6), fov: value(7), meters: value(8),
+            upscale_flags: ctx.creation.description.flags,
+        });
         victory_gpu::external::output_written(output);
         ctx.first_dispatch.call_once(|| {
             tracing::info!(render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
-                "FidelityFX 4 recorded the title's temporal dispatch");
+                "FidelityFX recorded the title's temporal dispatch");
         });
     } else {
         once!(
             warn,
             code,
-            "FidelityFX 4 provider rejected the title dispatch"
+            "FidelityFX provider rejected the title dispatch"
         );
     }
     code
@@ -731,6 +762,16 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_provider_selection_supports_nvidia_without_an_amd_ml_provider() {
+        let versions = vec![(1, "4.1.2".into()), (2, "3.1.9".into()), (3, "3.1.10".into())];
+        assert_eq!(choose_provider(&versions, "auto").unwrap().0, 3);
+        assert_eq!(choose_provider(&versions, "3").unwrap().0, 3);
+        assert_eq!(choose_provider(&versions, "4.1.2").unwrap().0, 1);
+        assert!(choose_provider(&versions[..1], "3").is_none());
+        assert!(choose_provider(&versions[1..], "4.1.2").is_none());
+    }
 
     #[test]
     fn validates_logical_rectangles_against_the_current_context() {

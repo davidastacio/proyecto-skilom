@@ -100,6 +100,25 @@ fn shader_model(device: &ID3D12Device) -> windows::core::Result<D3D_SHADER_MODEL
     Ok(sm.HighestShaderModel)
 }
 
+/// The runtime's bindless shaders and mesh dispatches need both features.
+/// Validate explicit selections too, instead of accepting a laptop's
+/// incompatible adapter and failing later during pipeline creation.
+fn runtime_features(device: &ID3D12Device) -> windows::core::Result<()> {
+    if shader_model(device)?.0 < D3D_SHADER_MODEL_6_6.0 {
+        return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL,
+            "VIctory requires Shader Model 6.6; update the graphics driver or select a compatible GPU"));
+    }
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+    // SAFETY: a feature structure matching the query and its size.
+    unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7,
+        (&raw mut options).cast(), size_of_val(&options) as u32)?; }
+    if options.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED {
+        return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL,
+            "VIctory requires mesh shaders; select a compatible GPU"));
+    }
+    Ok(())
+}
+
 /// Create the device used by the runtime and offline pipeline checks.
 /// An explicit DXGI index or name in `VICTORY_D3D12_ADAPTER` takes priority.
 /// Otherwise prefer a high-performance SM 6.6 adapter, then try DXGI's
@@ -127,7 +146,9 @@ pub fn create_preferred_device() -> windows::core::Result<ID3D12Device> {
                 let name = String::from_utf16_lossy(&desc.Description);
                 if !software(&desc) && adapter_matches(requested, index, name.trim_end_matches('\0'))
                 {
-                    return create(Some(&adapter));
+                    let device = create(Some(&adapter))?;
+                    runtime_features(&device)?;
+                    return Ok(device);
                 }
             }
             return Err(windows::core::Error::new(
@@ -145,13 +166,15 @@ pub fn create_preferred_device() -> windows::core::Result<ID3D12Device> {
                 };
                 if adapter.GetDesc1().is_ok_and(|desc| !software(&desc))
                     && let Ok(device) = create(Some(&adapter))
-                    && shader_model(&device).is_ok_and(|sm| sm.0 >= D3D_SHADER_MODEL_6_6.0)
+                    && runtime_features(&device).is_ok()
                 {
                     return Ok(device);
                 }
             }
         }
-        create(None)
+        let device = create(None)?;
+        runtime_features(&device)?;
+        Ok(device)
     }
 }
 

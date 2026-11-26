@@ -1,0 +1,4 @@
+[paths]
+# Las rutas se establecen para cada usuario desde Skilom.ps1.
+# Los archivos del juego no vienen incluidos.
+test_titles = []

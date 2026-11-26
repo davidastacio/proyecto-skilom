@@ -58,6 +58,8 @@ pub fn run(
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
     let fsr = fsr_4k::FsrPreset::requested()?;
+    let generation = victory_gpu::frame_generation::requested().map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(!generation || fsr.is_some(), "FSR Frame Generation requires a host temporal upscaler: set VICTORY_FSR=quality (or balanced/performance)");
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -69,19 +71,23 @@ pub fn run(
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = if let Some(preset) = fsr {
-        anyhow::ensure!(matches!(console, Console::SeriesX), "FSR 4K requires Series X mode");
-        fsr_4k::prepare_fsr_4k(&mut prepared, preset)?;
+        anyhow::ensure!(matches!(console, Console::SeriesX), "Host FSR requires Series X mode");
+        let output = fsr_4k::output_size()?;
+        fsr_4k::prepare_fsr_4k(&mut prepared, preset, output)?;
         let dir = cfg.fidelityfx_dir.as_deref().context(
-            "FSR 4K requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
+            "Host FSR requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
         )?;
+        if generation {
+            victory_gpu::frame_generation::initialize(dir).map_err(anyhow::Error::msg)?;
+        }
         // Select the provider before the first lookup builds the import registry.
         victory_hle::modules::fidelityfx::use_host_dir(dir)
             .map_err(anyhow::Error::msg)
-            .with_context(|| format!("loading FSR 4.1.2 from {}", dir.display()))?;
+            .with_context(|| format!("loading host FSR from {}", dir.display()))?;
         // SAFETY: Windows supports setting the environment across threads.
         // No title code has run or queried DXGI yet.
-        unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };
-        let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
+        unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", format!("{}x{}", output[0], output[1])) };
+        let cache = cfg.cache_subdir(&format!("images/fsr-{}-{}x{}-sdr", preset.name(), output[0], output[1]))?;
         victory_loader::load(&prepared, &cache)?
     } else {
         victory_loader::load(&prepared, &images)?

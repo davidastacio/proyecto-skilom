@@ -41,6 +41,10 @@ mod draw;
 pub mod dxgi;
 #[cfg(windows)]
 pub mod external;
+#[cfg(windows)]
+pub mod fidelityfx;
+#[cfg(windows)]
+pub mod frame_generation;
 pub mod fence;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]

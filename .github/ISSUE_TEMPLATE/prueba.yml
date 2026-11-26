@@ -1,0 +1,41 @@
+name: Reportar una prueba de Skilom
+description: Inicio, errores, rendimiento o Frame Generation del prototipo.
+title: '[Prueba] '
+body:
+  - type: markdown
+    attributes:
+      value: 'No adjuntes archivos del juego ni claves. Revisa los registros para quitar datos personales. Este prototipo no tiene jugabilidad ni rendimiento garantizados.'
+  - type: input
+    id: version
+    attributes:
+      label: Version o commit de Skilom
+      description: Copia la revision de VERSION.txt.
+    validations:
+      required: true
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Equipo
+      description: CPU, RAM, GPU y VRAM, controlador y version de Windows.
+    validations:
+      required: true
+  - type: textarea
+    id: profile
+    attributes:
+      label: Perfil usado
+      description: Resolucion, calidad FSR, FPS base y Frame Generation off/fsr3.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Resultado y pasos para reproducirlo
+      description: Indica si llego al menu o a una partida; distingue FPS renderizados y generados.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Registro
+      description: Registros en LOCALAPPDATA/Skilom/logs. Incluye el error y las lineas anteriores.
+      render: text

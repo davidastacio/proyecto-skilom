@@ -9197,6 +9197,7 @@ const BUFFERS: u32 = 2;
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
+    generation: Option<crate::frame_generation::Generator>,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -9633,6 +9634,20 @@ impl Host {
         self.present_planes(texture, state, None, frame)
     }
 
+    pub(crate) fn prepare_frame_generation(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        input: &crate::frame_generation::TemporalInputs,
+    ) {
+        let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = presenter.as_mut()
+            && let Some(generation) = p.generation.as_mut()
+        {
+            generation.prepare(&self.device, list, input, crate::queue::presented() + 1,
+                [p.width, p.height], p.format);
+        }
+    }
+
     /// Shows `texture`, optionally alpha-compositing a second `overlay` plane
     /// over it (Series S two-plane presentation), and returns them to their states.
     pub(crate) fn present_planes(
@@ -9689,6 +9704,11 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            if let Some(generation) = p.generation.as_mut()
+                && let Err(error) = generation.reset()
+            {
+                fail(format_args!("Frame Generation resize: {error}"));
+            }
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -9907,6 +9927,9 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
+            if let Some(generation) = p.generation.as_mut() {
+                generation.before_present(frame);
+            }
             let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
@@ -9949,15 +9972,21 @@ impl Host {
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            let generation = if crate::frame_generation::enabled() {
+                Some(crate::frame_generation::Generator::create(&self.device, &self.queue, &factory, hwnd, &desc)
+                    .map_err(|error| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, error))?)
+            } else { None };
+            let swap_chain = match &generation {
+                Some(generation) => generation.swap()?,
+                None => factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
+            };
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                generation,
                 width,
                 height,
                 format,

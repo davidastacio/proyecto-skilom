@@ -18,6 +18,15 @@ pub fn host_device() -> Option<ID3D12Device> {
 pub struct Recording<'a>(&'a crate::host::HostList);
 
 impl Recording<'_> {
+    /// The same temporal inputs used by upscaling, recorded before the
+    /// title reuses depth/motion textures. A no-op unless FG is initialized.
+    pub fn prepare_frame_generation(&self, input: &crate::frame_generation::TemporalInputs) {
+        if crate::frame_generation::enabled()
+            && let Some(host) = crate::host::host()
+        {
+            host.prepare_frame_generation(&self.0.list, input);
+        }
+    }
     /// Move a title texture to the state the provider will see. The list
     /// holds the backing resource through submission.
     pub fn texture(&self, resource: This, state: u32) -> Option<(ID3D12Resource, u32)> {

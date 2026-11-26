@@ -490,11 +490,12 @@ fn the_titles_upscaler_runs_on_the_host() {
     eprintln!("provider {:#x} {:?}", provider.id, unsafe {
         std::ffi::CStr::from_ptr(provider.name)
     });
-    assert!(
-        unsafe { std::ffi::CStr::from_ptr(provider.name) }
-            .to_bytes()
-            .starts_with(b"4.1.2")
-    );
+    let provider_name = unsafe { std::ffi::CStr::from_ptr(provider.name) }.to_string_lossy();
+    if std::env::var("VICTORY_FSR_VERSION").as_deref() == Ok("4.1.2") {
+        assert!(provider_name.starts_with("4.1.2"));
+    } else {
+        assert_eq!(victory_gpu::fidelityfx::version(&provider_name).unwrap()[0], 3);
+    }
     // Two frames: the first resets the history.
     for reset in [1, 0] {
         upscaling.reset = reset;
